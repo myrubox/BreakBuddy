@@ -41,3 +41,25 @@ func advance(due, now time.Time, minutes int) time.Time {
 	interval := time.Duration(minutes) * time.Minute
 	return due.Add((now.Sub(due)/interval + 1) * interval)
 }
+
+// workClock measures screen time, not keyboard activity. Blocked spans (locked
+// session, display off, sleep or a manual pause) don't erase earlier progress.
+type workClock struct {
+	last    time.Time
+	elapsed time.Duration
+	blocked bool
+}
+
+func (w *workClock) update(now time.Time, blocked bool) {
+	if !w.last.IsZero() && !blocked && !w.blocked {
+		if d := now.Sub(w.last); d > 0 {
+			w.elapsed += d
+		}
+	}
+	w.last = now
+	w.blocked = blocked
+}
+
+func (w *workClock) now() time.Time {
+	return time.Unix(0, 0).Add(w.elapsed)
+}

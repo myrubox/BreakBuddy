@@ -18,6 +18,7 @@ var u = syscall.NewLazyDLL("user32.dll")
 var g = syscall.NewLazyDLL("gdi32.dll")
 var s32 = syscall.NewLazyDLL("shell32.dll")
 var k32 = syscall.NewLazyDLL("kernel32.dll")
+var wts = syscall.NewLazyDLL("wtsapi32.dll")
 
 func c(d *syscall.LazyDLL, n string, a ...ptr) ptr { r, _, _ := d.NewProc(n).Call(a...); return r }
 func p[T any](v *T) ptr                            { return ptr(unsafe.Pointer(v)) }
@@ -63,13 +64,17 @@ type nid struct {
 }
 type cfgT struct{ Eyes, Posture, Corner int }
 
-var cfg = cfgT{20, 60, 0}
+var cfg = cfgT{20, 30, 0}
 var hwnd, inst, icon, taskbar ptr
 var sched schedule
 var kind, hover, scale int
 var showUntil, pauseUntil time.Time
-var paused, idle, preview, closing bool
-var lastTick time.Time
+var paused, preview, closing bool
+var locked, sleeping, displayOff bool
+var work workClock
+
+// GUID_CONSOLE_DISPLAY_STATE (Windows sends a DWORD with the new state).
+var consoleDisplay = syscall.GUID{Data1: 0x6fe69556, Data2: 0x704a, Data3: 0x47a0, Data4: [8]byte{0x8f, 0x24, 0xc2, 0x8d, 0x93, 0x6f, 0xda, 0x47}}
 
 const trayMsg = 0x8001
 
@@ -133,9 +138,19 @@ func main() {
 	}
 	taskbar = c(u, "RegisterWindowMessageW", p(w("TaskbarCreated")))
 	nn(0)
-	c(u, "SetTimer", hwnd, 1, 1000, 0)
-	lastTick = time.Now()
-	sched.reset(lastTick, cfg.Eyes, cfg.Posture)
+	if c(u, "SetTimer", hwnd, 1, 1000, 0) == 0 {
+		c(u, "MessageBoxW", 0, p(w("Не удалось запустить таймер напоминаний.")), p(w("BreakBuddy")), 0x10)
+		c(u, "DestroyWindow", hwnd)
+		return
+	}
+	if c(wts, "WTSRegisterSessionNotification", hwnd, 0) != 0 {
+		defer c(wts, "WTSUnRegisterSessionNotification", hwnd)
+	}
+	if n := c(u, "RegisterPowerSettingNotification", hwnd, p(&consoleDisplay), 0); n != 0 {
+		defer c(u, "UnregisterPowerSettingNotification", n)
+	}
+	work.update(time.Now(), false)
+	sched.reset(work.now(), cfg.Eyes, cfg.Posture)
 	if len(os.Args) > 1 && os.Args[1] == "--preview" {
 		show(Both, true)
 	}
@@ -149,43 +164,51 @@ func main() {
 		c(u, "DispatchMessageW", p(&m0))
 	}
 }
-func away() bool {
-	d := struct{ Size, Tick uint32 }{Size: 8}
-	return c(u, "GetLastInputInfo", p(&d)) != 0 && uint32(c(k32, "GetTickCount"))-d.Tick > 3*60*1000
-}
 func hide() { c(u, "ShowWindow", hwnd, 0); kind = 0; hover = 0; preview = false }
+
 func tick() {
 	now := time.Now()
-	gap := now.Sub(lastTick) > 10*time.Second
-	lastTick = now
-	if gap {
-		hide()
-		sched.reset(now, cfg.Eyes, cfg.Posture)
-	}
-	if kind != 0 && now.After(showUntil) {
+	blocked := paused || now.Before(pauseUntil) || locked || sleeping || displayOff
+	work.update(now, blocked)
+	if kind != 0 && (now.After(showUntil) || blocked && !preview) {
 		hide()
 	}
-	if paused || now.Before(pauseUntil) {
+	if blocked {
 		return
 	}
-	isIdle := away()
-	if isIdle && !idle && !preview {
-		hide()
-	}
-	if isIdle || idle {
-		sched.reset(now, cfg.Eyes, cfg.Posture)
-	}
-	idle = isIdle
-	if isIdle {
-		return
-	}
-	if k := sched.next(now, cfg.Eyes, cfg.Posture); k != 0 {
+	if k := sched.next(work.now(), cfg.Eyes, cfg.Posture); k != 0 {
 		if kind != 0 && !preview {
 			k |= kind
 		}
 		show(k, false)
 	}
 }
+
+type powerSetting struct {
+	GUID syscall.GUID
+	Size uint32
+	Data uint32
+}
+
+func powerEvent(event, param ptr) {
+	switch event {
+	case 4: // PBT_APMSUSPEND
+		sleeping = true
+	case 7, 18: // PBT_APMRESUMESUSPEND, PBT_APMRESUMEAUTOMATIC
+		sleeping = false
+	case 0x8013: // PBT_POWERSETTINGCHANGE
+		if param != 0 {
+			d := (*powerSetting)(unsafe.Pointer(param))
+			if d.GUID == consoleDisplay && d.Size == 4 {
+				displayOff = d.Data == 0
+			}
+		}
+	default:
+		return
+	}
+	tick()
+}
+
 func show(k int, test bool) {
 	kind = k
 	preview = test
@@ -242,8 +265,24 @@ func proc(h, m, wp, lp ptr) ptr {
 			menu()
 			return 0
 		}
-	case 0x113:
+	case 0x218: // WM_POWERBROADCAST
+		powerEvent(wp, lp)
+		return 1
+	case 0x2b1: // WM_WTSSESSION_CHANGE
+		switch wp {
+		case 7: // WTS_SESSION_LOCK
+			locked = true
+		case 8: // WTS_SESSION_UNLOCK
+			locked = false
+		default:
+			return 0
+		}
 		tick()
+		return 0
+	case 0x113: // WM_TIMER
+		if wp == 1 {
+			tick()
+		}
 		return 0
 	case 0x0F:
 		paint(h)
@@ -266,7 +305,7 @@ func proc(h, m, wp, lp ptr) ptr {
 		v := mouse(lp)
 		if v > 0 && kind != 0 {
 			if v == 2 && !preview {
-				sched.postpone(time.Now(), kind)
+				sched.postpone(work.now(), kind)
 			}
 			hide()
 		}
@@ -347,25 +386,26 @@ func menu() {
 	case v == 2:
 		hide()
 		pauseUntil = now.Add(time.Hour)
-		sched.reset(pauseUntil, cfg.Eyes, cfg.Posture)
+		work.update(now, true)
 	case v == 3:
 		hide()
 		paused = false
 		pauseUntil = time.Time{}
-		sched.reset(now, cfg.Eyes, cfg.Posture)
+		work.update(now, locked || sleeping || displayOff)
 	case v == 4:
 		hide()
 		paused = true
+		work.update(now, true)
 	case v == 9:
 		closing = true
 		c(u, "DestroyWindow", hwnd)
 	case v >= 10 && v < 15:
 		cfg.Eyes = ee[v-10]
-		sched.reset(now, cfg.Eyes, cfg.Posture)
+		sched.eye = work.now().Add(time.Duration(cfg.Eyes) * time.Minute)
 		save()
 	case v >= 20 && v < 25:
 		cfg.Posture = pp[v-20]
-		sched.reset(now, cfg.Eyes, cfg.Posture)
+		sched.pose = work.now().Add(time.Duration(cfg.Posture) * time.Minute)
 		save()
 	case v >= 30 && v < 34:
 		cfg.Corner = v - 30
